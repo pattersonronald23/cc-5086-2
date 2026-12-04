@@ -1,75 +1,37 @@
-export const G = 9.81;
-export const SIM_DT = 1 / 120;
+// 车辆运行层：run 状态、运动学积分、停车/完赛与事件。
+// 刹车平衡的三阶段（踏板映射 / 轴荷估计 / 轮端限幅 + 分配反馈）已拆到 ./brake/*，
+// 本文件只负责按固定执行顺序调用 brake/pipeline，因此调校界面（game.js 主循环）
+// 与计时赛/回放（simulate）/独立调用端共用同一条求值路径。
 
-export const AXLES = ['front', 'rear'];
-export const WHEELS = ['FL', 'FR', 'RL', 'RR'];
-export const AXLE_WHEELS = { front: ['FL', 'FR'], rear: ['RL', 'RR'] };
+export {
+  G,
+  SIM_DT,
+  AXLES,
+  WHEELS,
+  AXLE_WHEELS,
+  clamp01,
+  defaultVehicle,
+  maxRequestDecel,
+  slopeAngleAt,
+  trackHeightAt,
+  axleLoads,
+  idealFrontBias,
+  wheelLoadsOf,
+  wheelRadiiOf,
+} from './brake/vehicle.js';
+export { requestedTireForce } from './brake/pedal.js';
+export {
+  evaluateBrakeStep,
+  evaluateHoldStep,
+  summarizeStep,
+  BRAKE_INTERFACE_VERSION,
+} from './brake/pipeline.js';
 
-export function clamp01(v) {
-  return v < 0 ? 0 : v > 1 ? 1 : v;
-}
-
-export function defaultVehicle(overrides = {}) {
-  return {
-    name: '试验车',
-    mass: 1200,
-    wheelbase: 2.7,
-    cgToFront: 1.15,
-    cgHeight: 0.55,
-    muPeak: 1.0,
-    muSlide: 0.72,
-    ...overrides,
-  };
-}
-
-// 线控制动踏板：0..1 映射到目标减速度，上限略高于附着极限，重刹可逼出抱死
-export function maxRequestDecel(vehicle) {
-  return 1.15 * vehicle.muPeak * G;
-}
-
-export function slopeAngleAt(track, x) {
-  let grade = track.segments[track.segments.length - 1].grade;
-  for (const seg of track.segments) {
-    if (x >= seg.x0 && x < seg.x1) { grade = seg.grade; break; }
-  }
-  return Math.atan(grade);
-}
-
-export function trackHeightAt(track, x) {
-  let y = 0;
-  for (const seg of track.segments) {
-    if (x <= seg.x0) break;
-    const to = Math.min(x, seg.x1);
-    y -= seg.grade * (to - seg.x0);
-    if (x <= seg.x1) break;
-  }
-  return y;
-}
-
-// 轴荷：tireForce 为轮胎纵向力总和（含坡道驻车分量）。
-// 对质心取矩时坡度上的摩擦/制动力作用在接地面（质心下方 h），故转移量 = F*h/L。
-export function axleLoads(vehicle, theta, tireForce) {
-  const { mass, wheelbase: L, cgToFront: lf, cgHeight: h } = vehicle;
-  const lr = L - lf;
-  const wn = mass * G * Math.cos(theta);
-  return {
-    front: (wn * lr + tireForce * h) / L,
-    rear: (wn * lf - tireForce * h) / L,
-  };
-}
-
-// 双轴同时到极限的前轴偏置（与坡度无关）：(lr + μh)/L
-export function idealFrontBias(vehicle) {
-  const lr = vehicle.wheelbase - vehicle.cgToFront;
-  return (lr + vehicle.muPeak * vehicle.cgHeight) / vehicle.wheelbase;
-}
-
-// 踏板 = 目标减速度；坡道上系统自动补偿重力分量，
-// 因此同一踏板驶上坡度后所需轮胎力改变 → 前后轴抓地重新分配
-export function requestedTireForce(vehicle, theta, pedal) {
-  const target = clamp01(pedal) * maxRequestDecel(vehicle);
-  return Math.max(0, vehicle.mass * (target + G * Math.sin(theta)));
-}
+import {
+  G, SIM_DT, AXLES, clamp01, idealFrontBias, slopeAngleAt, wheelLoadsOf,
+} from './brake/vehicle.js';
+import { evaluateBrakeStep, evaluateHoldStep } from './brake/pipeline.js';
+import { requestedTireForce } from './brake/pedal.js';
 
 export function createRun(scenario) {
   return {
@@ -89,115 +51,21 @@ export function createRun(scenario) {
   };
 }
 
-function wheelLoadsOf(loads) {
-  return { FL: loads.front / 2, FR: loads.front / 2, RL: loads.rear / 2, RR: loads.rear / 2 };
-}
-
-// 需求爬升级联求解：制动力需求从零爬升到目标值的过程中，滚动轴在需求越过
-// μ_peak*N(λ) 处依次起滑锁定（λ 为爬升比例）。每个锁死组合下轮胎力是 λ 的线性
-// 函数，故锁定次序可解析求得。上一拍已锁定的轴在需求低于 μ_slide*N 时恢复滚动。
-function solveBraking(V, theta, demand, prevLocked) {
-  const wn = V.mass * G * Math.cos(theta);
-  const lf = V.cgToFront;
-  const lr = V.wheelbase - lf;
-  const hOverL = V.cgHeight / V.wheelbase;
-  const locked = { front: !!prevLocked.front, rear: !!prevLocked.rear };
-
-  const coefs = (set) => {
-    // fb(λ) = α + βλ：锁定轴出力 μ_slide*N(fb)，滚动轴出力 λ*需求
-    let A = 0;
-    let B = 0;
-    let C = 0;
-    for (const ax of AXLES) {
-      if (set[ax]) {
-        A += V.muSlide * wn * (ax === 'front' ? lr : lf) / V.wheelbase;
-        C += (ax === 'front' ? 1 : -1) * V.muSlide * hOverL;
-      } else {
-        B += demand[ax];
-      }
-    }
-    return { alpha: A / (1 - C), beta: B / (1 - C) };
-  };
-
-  const lockCrossing = (ax, alpha, beta, lambda) => {
-    const sign = ax === 'front' ? 1 : -1;
-    const nbase = wn * (ax === 'front' ? lr : lf) / V.wheelbase;
-    const capAt = (l) => V.muPeak * (nbase + sign * hOverL * (alpha + beta * l));
-    // 爬升位置 λ 处的需求为 λ·需求
-    if (lambda * demand[ax] > capAt(lambda) + 1e-9) return lambda; // 当前已越限
-    if (demand[ax] <= capAt(1) + 1e-9) return null; // 爬升全程不越限
-    const den = demand[ax] - V.muPeak * sign * hOverL * beta;
-    if (den <= 0) return null;
-    const l = (V.muPeak * (nbase + sign * hOverL * alpha)) / den;
-    return Math.min(1, Math.max(lambda, l));
-  };
-
-  for (let outer = 0; outer < 4; outer++) {
-    let lambda = 0;
-    for (let iter = 0; iter < 6; iter++) {
-      const { alpha, beta } = coefs(locked);
-      let bestLambda = Infinity;
-      let bestAxle = null;
-      for (const ax of AXLES) {
-        if (locked[ax]) continue;
-        const l = lockCrossing(ax, alpha, beta, lambda);
-        if (l !== null && l < bestLambda) { bestLambda = l; bestAxle = ax; }
-      }
-      if (!bestAxle) break;
-      locked[bestAxle] = true;
-      lambda = Math.min(1, Math.max(lambda, bestLambda));
-    }
-    const sol = finalize(V, wn, lr, hOverL, demand, locked);
-    // 粘滑迟滞：上一拍锁定的轴，需求回落到 μ_slide*N 以下才恢复滚动
-    let released = false;
-    for (const ax of AXLES) {
-      if (locked[ax] && prevLocked[ax] && demand[ax] <= V.muSlide * Math.max(0, sol.loads[ax]) + 1e-9) {
-        locked[ax] = false;
-        released = true;
-      }
-    }
-    if (!released) return sol;
-  }
-  return finalize(V, wn, lr, hOverL, demand, locked);
-}
-
-function finalize(V, wn, lr, hOverL, demand, locked) {
-  const L = V.wheelbase;
-  const lf = L - lr;
-  // 锁定轴的力依赖载荷，载荷依赖 fb：闭式回代
-  let A = 0;
-  let B = 0;
-  let C = 0;
-  for (const ax of AXLES) {
-    if (locked[ax]) {
-      A += V.muSlide * wn * (ax === 'front' ? lr : lf) / L;
-      C += (ax === 'front' ? 1 : -1) * V.muSlide * hOverL;
-    } else {
-      B += demand[ax];
-    }
-  }
-  const fb = (A + B) / (1 - C);
-  const loads = {
-    front: (wn * lr + fb * V.cgHeight) / L,
-    rear: (wn * lf - fb * V.cgHeight) / L,
-  };
-  const forces = {
-    front: locked.front ? V.muSlide * Math.max(0, loads.front) : demand.front,
-    rear: locked.rear ? V.muSlide * Math.max(0, loads.rear) : demand.rear,
-  };
-  return { loads, forces, locked: { front: locked.front, rear: locked.rear } };
-}
-
-function makeFrame(run, theta, pedal, bias, loads, forces, fb, locked, decel, accel) {
+function makeFrame(run, theta, pedal, bias, loads, forces, fb, locked, decel, accel, brake, torques) {
   return {
     t: run.t, x: run.x, v: run.v, theta, pedal, bias,
     loads: { front: loads.front, rear: loads.rear },
     wheelLoads: wheelLoadsOf(loads),
     forces: { front: forces.front, rear: forces.rear },
     wheelForces: { FL: forces.front / 2, FR: forces.front / 2, RL: forces.rear / 2, RR: forces.rear / 2 },
+    torques: torques ?? {
+      front: (brake?.torqueRequest?.front ?? 0),
+      rear: (brake?.torqueRequest?.rear ?? 0),
+    },
     fb, decel, accel,
     locked: { front: locked.front, rear: locked.rear },
     stopped: run.stopped, finished: run.finished, escaped: run.escaped,
+    brake: brake ?? null,
   };
 }
 
@@ -210,20 +78,23 @@ export function stepRun(run, input, dt = SIM_DT) {
   if (run.stopped) {
     run.locked = { front: false, rear: false };
     const holdNeed = V.mass * G * Math.sin(theta);
-    if (requestedTireForce(V, theta, pedal) >= holdNeed - 1e-9) {
-      const loads = axleLoads(V, theta, holdNeed);
-      const forces = { front: holdNeed * bias, rear: holdNeed * (1 - bias) };
+    const intentForce = requestedTireForce(V, theta, pedal);
+    if (intentForce >= holdNeed - 1e-9) {
+      const hold = evaluateHoldStep({ vehicle: V, theta, holdForce: holdNeed, bias });
       run.t += dt;
       run.frameCount += 1;
-      run.frame = makeFrame(run, theta, pedal, bias, loads, forces, holdNeed, run.locked, 0, 0);
+      run.frame = makeFrame(
+        run, theta, pedal, bias, hold.loads, hold.forces, hold.fbTotal,
+        run.locked, 0, 0, hold.trace, hold.torques,
+      );
       return run.frame;
     }
     run.stopped = false; // 坡道上驻车力不足，溜车
   }
 
-  const fReq = requestedTireForce(V, theta, pedal);
-  const demand = { front: fReq * bias, rear: fReq * (1 - bias) };
-  const { loads, forces, locked: lockedNow } = solveBraking(V, theta, demand, run.locked);
+  const result = evaluateBrakeStep({ vehicle: V, theta, pedal, bias, prevLocked: run.locked });
+  const fReq = result.trace.intent.requestedForce;
+  const { loads, forces, locked: lockedNow } = result;
 
   // 首次抱死事件：保留锁止瞬间各轮法向载荷
   for (const ax of AXLES) {
@@ -238,7 +109,7 @@ export function stepRun(run, input, dt = SIM_DT) {
   }
   run.locked = { front: lockedNow.front, rear: lockedNow.rear };
 
-  const fbTotal = forces.front + forces.rear;
+  const fbTotal = result.fbTotal;
   const decel = fbTotal / V.mass; // 纵向减速 = 各轮力合成 / 质量
   const accel = G * Math.sin(theta) - decel;
   run.v += accel * dt;
@@ -255,7 +126,10 @@ export function stepRun(run, input, dt = SIM_DT) {
   if (run.x >= run.track.length) { run.finished = true; run.escaped = true; }
   if (run.stopped) run.finished = true;
 
-  run.frame = makeFrame(run, theta, pedal, bias, loads, forces, fbTotal, run.locked, decel, accel);
+  run.frame = makeFrame(
+    run, theta, pedal, bias, loads, forces, fbTotal, run.locked,
+    decel, accel, result.trace, result.torques,
+  );
   run.frameCount += 1;
   return run.frame;
 }

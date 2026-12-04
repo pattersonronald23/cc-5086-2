@@ -6,6 +6,11 @@
   "description": "刹车平衡交互试车台：坡度载荷转移、前后轴抱死、偏置方案对比与回放",
   "scripts": {
     "test": "node --test tests/*.test.js",
-    "start": "node tools/serve.js"
+    "start": "node tools/serve.js",
+    "report": "node tools/brake-report.mjs",
+    "report:heavy": "node tools/brake-report.mjs --scenario heavy-downhill --pedal 0.72 --bias ideal",
+    "analyze": "node tools/analyze.mjs all",
+    "parity": "node tools/entry-parity.mjs",
+    "verify": "node tools/verify.mjs"
   }
 }
